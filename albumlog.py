@@ -20,11 +20,11 @@ FOLDER = os.path.expanduser("~/.local/share/albumlog")
 DATA = os.path.join(FOLDER, "log.tsv")
 WISHLIST = os.path.join(FOLDER, "wishlist.tsv")
 FIELDS = ["date", "artist", "album", "year", "listen", "favorite",
-          "format", "genre", "country", "note"]
-OLD_FIELDS = ["date", "artist", "album", "year", "listen", "favorite", "note"]
-WISH_FIELDS = ["added", "artist", "album", "priority", "note"]
+          "format", "genre", "country"]
+OLD_FIELDS = ["date", "artist", "album", "year", "listen", "favorite"]
+WISH_FIELDS = ["added", "artist", "album", "priority"]
 # Fields that describe the album itself; they are kept the same on every entry.
-DETAIL_FIELDS = ["year", "favorite", "format", "genre", "country", "note"]
+DETAIL_FIELDS = ["year", "favorite", "format", "genre", "country"]
 HEART = "♥"   # favorite in the log
 STAR = "★"    # priority on the wishlist
 DEFAULT_FORMAT = "digital"
@@ -352,7 +352,7 @@ how logging works:
 
   A new album asks, in this order: artist, album (the only required
   fields), listen (f/l), year (optional), favorite, format, genres,
-  countries, note, date (default: today).
+  countries, date (default: today).
 
 repeat listen (an album you already logged):
   albumlog add opens fzf with every logged album, for example
@@ -369,12 +369,10 @@ repeat listen (an album you already logged):
       normal prompt with the saved value as default. Artist, album and
       year are not asked: correct them in the .tsv file, or with:
       albumlog edit ID
-   3. shows the note and asks "Add a new note? [y/N]". A new note is added
-      after the old one, separated by " | ". The old note is never erased;
-   4. uses today's date automatically and says which time this is, for
+   3. uses today's date automatically and says which time this is, for
       example: logging it for the 3rd time on 2026-11-25.
   Changed details are saved on every entry of the album, so the list never
-  disagrees with itself. A note belongs to the album, not to one entry.
+  disagrees with itself.
   wish done ID follows the same flow, without the fzf step.
 
 fields:
@@ -401,7 +399,6 @@ fields:
               (JP Japan). Aliases: uk, usa, czech republic, turkey, ivory
               coast. England, Scotland, Wales and Northern Ireland are
               saved as GB. Without fzf you type.
-  note        free text, shared by all entries of an album
   date        YYYY-MM-DD, no time of day. To backdate an entry, use edit.
   symbols     ♥ favorite in the log      ★ priority on the wishlist
 
@@ -431,7 +428,7 @@ edit, fav, rm:
   edit ID  asks every field, including artist, album and year, with the
            current values as defaults. The date and listen type change
            only that entry; everything else, including the names, is
-           applied to every entry of the album. edit can replace the note.
+           applied to every entry of the album.
   fav ID   switches the heart for every entry of the album.
   rm ID    one entry: confirm with y. Several entries: o removes only that
            one, a removes all of them, c cancels.
@@ -448,7 +445,7 @@ summaries and stats:
   how many are already in your log.
 
 wishlist:
-  wish add          add an album (artist, album, priority, optional note)
+  wish add          add an album (artist, album, priority)
   wish list         show the wishlist (default wish command)
   wish edit ID      edit a wishlist entry
   wish star ID      toggle the priority star
@@ -468,9 +465,11 @@ storage:
   ~/.local/share/albumlog/wishlist.tsv   albums you plan to listen to
   UTF-8, tab-separated, with a header row; one row of log.tsv is one entry.
   log.tsv columns:
-     date artist album year listen favorite format genre country note
+     date artist album year listen favorite format genre country
   wishlist.tsv columns:
-     added artist album priority note
+     added artist album priority
+  Files from older versions with a note column still load; the column is
+  dropped the next time the file is saved.
   Editing by hand: keep the header and one tab between values; yes/no for
   favorite and priority; first/last for listen; one of digital, vinyl, CD,
   cassette for format (lp, cd and similar spellings are corrected on load);
@@ -488,7 +487,7 @@ good to know:
   - A repeat is recognized by exact artist and album name (capitals
     ignored), so a typo creates a separate album. Fix it in log.tsv.
   - Renaming an album to match another logged album merges the two.
-  - No time of day, no rating, and no locking (single user).
+  - No time of day, no rating, no notes, and no locking (single user).
   - ISO 3166-1 has no entries for England, Scotland, Wales or Kosovo.
 
 examples:
@@ -501,7 +500,7 @@ examples:
   albumlog -F vinyl                only albums heard on vinyl
   albumlog -t "indie rock"         only albums with that genre
   albumlog -c japan -s year        only that country, sorted by year
-  albumlog -g dinosaur             search artist, album, year, tags, note
+  albumlog -g dinosaur             search artist, album, year, format, tags
   albumlog -l first                only albums whose first entry is a first listen
   albumlog -f -F vinyl -c jp       filters can be combined
   albumlog artists -s albums       artists with the most albums first
@@ -579,20 +578,20 @@ def table(rows, header, right=(), measure=None):
 def cells(r):
     return (str(r["id"]), r["date"], r["artist"], r["album"], r["year"],
             str(r["times"]), r["listen"], HEART if r["favorite"] == "yes" else "",
-            r["format"], r["genre"], r["country"], r["note"])
+            r["format"], r["genre"], r["country"])
 
 
 HEADER = ("#", "Date", "Artist", "Album", "Year", "Logged", "Listen", HEART,
-          "Format", "Genre", "Country", "Note")
+          "Format", "Genre", "Country")
 RIGHT = (0, 4, 5)
 
-WISH_HEADER = ("#", "Added", "Artist", "Album", STAR, "Note")
+WISH_HEADER = ("#", "Added", "Artist", "Album", STAR)
 WISH_RIGHT = (0,)
 
 
 def wish_cells(r):
     return (str(r["id"]), r["added"], r["artist"], r["album"],
-            STAR if r["priority"] == "yes" else "", r["note"])
+            STAR if r["priority"] == "yes" else "")
 
 
 # ---------- formats, tags and countries ----------
@@ -729,7 +728,11 @@ def clean(text):
 
 
 def read_tsv(path, fields, default_columns):
-    """Read a tab-separated file into dicts with a position-based id."""
+    """Read a tab-separated file into dicts with a position-based id.
+
+    Columns that are not in `fields` (for example the old note column)
+    are ignored, so they disappear the next time the file is saved.
+    """
     rows = []
     if not os.path.isfile(path):
         return rows
@@ -744,7 +747,8 @@ def read_tsv(path, fields, default_columns):
                 columns = line.split("\t")
                 continue
             r = {k: "" for k in fields}
-            r.update(zip(columns, line.split("\t")))
+            r.update((c, v) for c, v in zip(columns, line.split("\t"))
+                     if c in fields)
             rows.append(r)
     for i, r in enumerate(rows, 1):
         r["id"] = i
@@ -967,12 +971,11 @@ def prompt_details(cur):
         "format": ask_format(cur["format"]),
         "genre": ask_genres(cur["genre"]),
         "country": prompt_countries(cur["country"]),
-        "note": optional("Note (optional)", cur["note"]),
     }
 
 
 def revise_details(cur):
-    """Repeat listen: offer to change each saved field; never replace the note.
+    """Repeat listen: offer to change each saved field.
 
     Artist, album and year are not asked; they are corrected in the .tsv file.
     """
@@ -989,12 +992,6 @@ def revise_details(cur):
         d["genre"] = ask_genres(cur["genre"])
     if change("Countries", country_names(cur["country"])):
         d["country"] = prompt_countries(cur["country"])
-
-    print(f"Note: {cur['note'] or '-'}")
-    if confirm("Add a new note?", False):
-        new = clean(input("New note: "))
-        if new:
-            d["note"] = f"{cur['note']} | {new}" if cur["note"] else new
     return d
 
 
@@ -1012,25 +1009,24 @@ def show_logged(group):
         ("Format", base["format"]),
         ("Genres", base["genre"]),
         ("Countries", country_names(base["country"])),
-        ("Note", base["note"]),
     )
     for label, value in shown:
         print(f"  {label + ':':<11}{value or '-'}")
 
 
-def blank_entry(artist="", album="", note=""):
+def blank_entry(artist="", album=""):
     return {"id": 0, "date": date.today().isoformat(), "artist": artist,
             "album": album, "year": "", "listen": "", "favorite": "no",
-            "format": "", "genre": "", "country": "", "note": note}
+            "format": "", "genre": "", "country": ""}
 
 
-def log_listen(rows, artist="", album="", note=""):
+def log_listen(rows, artist="", album=""):
     """Log one listen and append it to `rows`.
 
     With no artist and album given (albumlog add), fzf offers the albums
     already logged. A repeat listen shows the saved details, offers to change
-    each one, keeps the old note, and uses today's date. Changed details are
-    copied to every entry of that album.
+    each one, and uses today's date. Changed details are copied to every
+    entry of that album.
     """
     group = None
     if not artist and not album:
@@ -1040,7 +1036,7 @@ def log_listen(rows, artist="", album="", note=""):
         album = ask("Album", album, need)
         group = album_entries(rows, (artist.casefold(), album.casefold()))
 
-    entry = blank_entry(artist, album, note)
+    entry = blank_entry(artist, album)
     if group:
         base = first_of(group)
         entry["artist"], entry["album"] = base["artist"], base["album"]
@@ -1145,10 +1141,9 @@ def cmd_wish_add(args):
             sys.exit("cancelled")
 
     prio = ask("Priority? [y/n]", "n", yes_no)
-    note = optional("Note (optional)")
     entry = {"id": len(wishes) + 1, "added": date.today().isoformat(),
              "artist": artist, "album": album,
-             "priority": "yes" if prio.lower() == "y" else "no", "note": note}
+             "priority": "yes" if prio.lower() == "y" else "no"}
     wishes.append(entry)
     wsave(wishes)
     print(f"added to wishlist #{entry['id']}: {artist} - {album}")
@@ -1162,7 +1157,6 @@ def cmd_wish_edit(args):
     prio = ask("Priority? [y/n]", "y" if r["priority"] == "yes" else "n",
                yes_no)
     r["priority"] = "yes" if prio.lower() == "y" else "no"
-    r["note"] = optional("Note (optional)", r["note"])
     wsave(wishes)
     print(f"updated wishlist #{r['id']}")
 
@@ -1190,7 +1184,7 @@ def cmd_wish_done(args):
     wishes = wload()
     w = find(wishes, args.id)
     rows = load()
-    entry = log_listen(rows, w["artist"], w["album"], w["note"])
+    entry = log_listen(rows, w["artist"], w["album"])
     save(rows)              # the log is saved first, so nothing can be lost
     wishes.remove(w)
     wsave(wishes)
@@ -1214,7 +1208,7 @@ def cmd_wish_list(args):
     if args.search:
         q = args.search.lower()
         wishes = [r for r in wishes
-                  if q in " ".join((r["artist"], r["album"], r["note"])).lower()]
+                  if q in " ".join((r["artist"], r["album"])).lower()]
     if not wishes:
         sys.exit("no wishlist entries (add one with: albumlog wish add)")
     wishes = sorted(wishes, key=WISH_SORTS[args.sort], reverse=args.reverse)
@@ -1250,8 +1244,7 @@ def cmd_list(args):
         rows = [r for r in rows
                 if q in " ".join((r["artist"], r["album"], r["year"],
                                   r["format"], r["genre"], r["country"],
-                                  country_names(r["country"]),
-                                  r["note"])).lower()]
+                                  country_names(r["country"]))).lower()]
     if not rows:
         sys.exit("no entries (add one with: albumlog add)")
 
@@ -1468,7 +1461,7 @@ def main():
     ls.add_argument("-c", "--country", metavar="COUNTRY",
                     help="only entries with this country (code or name)")
     ls.add_argument("-g", "--search", metavar="TEXT",
-                    help="search artist, album, year, format, tags and note")
+                    help="search artist, album, year, format and tags")
     ls.add_argument("-n", "--limit", type=int, metavar="N",
                     help="rows per page (default: fits the terminal)")
     ls.add_argument("--no-page", action="store_true",
@@ -1524,7 +1517,7 @@ def main():
     wl.add_argument("-r", "--reverse", action="store_true",
                     help="reverse the sort order")
     wl.add_argument("-g", "--search", metavar="TEXT",
-                    help="search artist, album and note")
+                    help="search artist and album")
     wl.set_defaults(func=cmd_wish_list)
     wk = wsub.add_parser("pick", help="pick a random album")
     wk.add_argument("-p", "--priority", action="store_true",

@@ -6,7 +6,7 @@ A small offline album log for the terminal, like a personal, private anti-RateYo
 
 - Log an album every time you hear it. The list shows each album once, with a Logged count you can sort by (`albumlog -s times`).
 - Fuzzy search of your logged albums when you add, so logging a repeat listen takes a few keystrokes.
-- Favorite ♥, format, genres, countries and notes. A new note never erases the old one.
+- Favorite ♥, format, genres and countries. Only artist and album are required.
 - Boxed, paged tables with sorting and filters.
 - Fuzzy country picker with fzf. Only ISO 3166-1 alpha-2 codes are saved.
 - A wishlist with a priority ★, a random pick and a one-step move into the log.
@@ -53,7 +53,6 @@ Run `albumlog -h` for every command, option, key and rule.
 
 - shows its saved details and how many times you logged it,
 - asks whether to change each one: favorite, format, genres and countries (default: no, so Enter keeps the saved value),
-- offers to add a new note without erasing the old one (default: no),
 - uses today's date and tells you which time this is (2nd, 3rd, and so on).
 
 Artist, album and year are not asked again. Press Esc in fzf to log a new album instead.
@@ -73,7 +72,7 @@ Both are tab-separated UTF-8 text with a header row, and one row of `log.tsv` is
 
 - The `#` number is a row position, not a saved value. It can change after a removal, so check it before using `fav`, `edit`, `rm` or `wish star`.
 - Repeat listens are recognized by exact artist and album name (capitals ignored), so a typo creates a separate album.
-- Dates are saved without a time (`YYYY-MM-DD`). There is no rating, by design.
+- Dates are saved without a time (`YYYY-MM-DD`). There is no rating and no notes, by design.
 
 ## Documentation
 
