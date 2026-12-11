@@ -2,9 +2,12 @@
 """Minimal offline album log and wishlist manager: tiny, personal, anti-RateYourMusic."""
 
 import argparse
+import difflib
 import os
 import random
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -37,8 +40,8 @@ FORMAT_ALIASES = {
     "cassette": "cassette", "tape": "cassette",
 }
 COMMANDS = {"add", "list", "fav", "edit", "rm", "artists", "years", "tags",
-            "stats", "wish"}
-WISH_COMMANDS = {"add", "list", "edit", "rm", "done", "pick", "star"}
+            "stats", "wish", "play"}
+WISH_COMMANDS = {"add", "list", "edit", "rm", "done", "pick", "star", "play"}
 
 # Sort keys for the list view. Descending for the ones in DESC.
 SORTS = {
@@ -327,6 +330,8 @@ quick start:
   albumlog -s times     most logged first
   albumlog stats        totals for the log and the wishlist
   albumlog wish add     add an album to the wishlist
+  albumlog play pick    play a random digital album in MPD
+  albumlog wish play 3  search and play wishlist entry 3 in MPD
 
 commands:
   add               log an album, new or already logged
@@ -334,6 +339,8 @@ commands:
   edit ID           edit an entry (Enter keeps a value, "-" clears optional ones)
   fav ID            toggle the favorite heart for the whole album
   rm ID             remove one entry, or all entries of the album
+  play ID|pick [fav]
+                    search and play a digital album in MPD (see mpd below)
   artists           summary per artist
   years             summary per release year (--listened: per listening year)
   tags [genre|country|format]
@@ -420,6 +427,7 @@ list:
      a  sort by artist           b  sort by album
      y  sort by year             t  most logged first
      r  reverse the current order
+     l  play an album in MPD (l 12 plays #12, or l asks for the number)
      q  quit
 
 edit, fav, rm:
@@ -451,7 +459,8 @@ wishlist:
   wish star ID      toggle the priority star
   wish rm ID        remove a wishlist entry
   wish done ID      you listened to it: log it and remove it from the list
-  wish pick         pick a random album
+  wish pick         pick a random album; offers to play it in MPD
+  wish play ID      search and play a wishlist entry in MPD
   List options: -s added|priority|artist|album (default: added, oldest
   first)   -p priority only   -r reverse   -g TEXT search
   Pick option:  -p  pick only among priority albums
@@ -459,6 +468,41 @@ wishlist:
   the wishlist is refused. If it is already in your log, you are warned and
   asked to confirm. wish done saves the log first and then removes the
   wishlist entry, so an interruption cannot lose it.
+
+mpd (search and play):
+  albumlog can search your MPD database and play an album. It needs a running
+  MPD service and nothing else (no mpc, no extra Python modules).
+
+  Where it plays:
+     albumlog play ID        play logged album ID (a # from the list)
+     albumlog play pick      play a random digital album
+     albumlog play pick fav  play a random digital favorite album
+     l (or l ID)             in the list: play that row
+     wish play ID            play a wishlist entry
+     wish pick               after the random pick: "Search and play it in
+                             MPD? [y/N]"
+
+  Rules:
+   - Logged albums: only albums logged as digital are searched. Vinyl, CD
+     and cassette albums are refused with a message.
+   - The search is fuzzy. Capitals, accents, punctuation, "&" and "and", a
+     leading "The" and brackets such as (Remastered) are ignored, so
+     imperfectly tagged albums are still found.
+   - One clear match (95% or better) plays at once. If unsure, you get a
+     numbered list with year, genre, track count, file formats and the
+     folder path of each candidate (no tracklist). Pick a number, or press
+     Enter to cancel.
+   - Nothing close in the database: "not found in the MPD database".
+   - Playing replaces the MPD queue with the album, then starts playback.
+   - MPD not running: wish play and play print that it will not work. wish
+     pick simply skips the question. In the list, l prints the same message.
+
+  Connection: MPD_HOST and MPD_PORT are used when set (MPD_HOST can be
+  password@host or a socket path). Otherwise /run/mpd/socket,
+  $XDG_RUNTIME_DIR/mpd/socket and localhost:6600 are tried.
+  Folder paths are relative to MPD's music directory. The full path is shown
+  when MPD reports it (local socket) or when MPD_MUSIC_DIR is set.
+  Needs MPD 0.21 or newer.
 
 storage:
   ~/.local/share/albumlog/log.tsv        every time you logged an album
@@ -489,6 +533,8 @@ good to know:
   - Renaming an album to match another logged album merges the two.
   - No time of day, no rating, no notes, and no locking (single user).
   - ISO 3166-1 has no entries for England, Scotland, Wales or Kosovo.
+  - MPD matching depends on the tags in your MPD database. A badly tagged
+    album can show up as "not found" or as a low-percentage choice.
 
 examples:
   albumlog add                     log an album: pick a logged one or Esc for new
@@ -511,10 +557,14 @@ examples:
   albumlog fav 12                  toggle the heart on album 12
   albumlog edit 12                 edit entry 12
   albumlog rm 12                   remove entry 12, or all entries of its album
+  albumlog play 12                 search and play logged album 12 in MPD
+  albumlog play pick               play a random digital album
+  albumlog play pick fav           play a random digital favorite
   albumlog wish add                add an album to the wishlist
   albumlog wish -p                 priority albums on the wishlist
   albumlog wish star 3             toggle priority on wishlist entry 3
-  albumlog wish pick -p            pick among priority albums
+  albumlog wish pick -p            random priority album, then offer to play it
+  albumlog wish play 3             search and play wishlist entry 3 in MPD
   albumlog wish done 3             move wishlist entry 3 into the log
 """
 
@@ -867,6 +917,286 @@ def pick_logged(rows):
     return items[int(res.stdout.split("\t", 1)[0])]
 
 
+# ---------- MPD (search and play) ----------
+
+MPD_TIMEOUT = 30
+MIN_MATCH = 0.60      # below this a candidate is not shown
+SURE_MATCH = 0.95     # a single match at or above this plays without asking
+MAX_CHOICES = 8
+MPD_DOWN = ("MPD is not running on this machine (checked MPD_HOST/MPD_PORT, "
+            "the default sockets and localhost:6600)")
+
+
+class MPDError(Exception):
+    pass
+
+
+class MPD:
+    """A very small MPD protocol client (standard library only)."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.reader = sock.makefile("rb")
+
+    def send(self, text):
+        """Send a command (or a command list). Returns [(key, value), ...]."""
+        self.sock.sendall((text + "\n").encode("utf-8"))
+        out = []
+        while True:
+            raw = self.reader.readline()
+            if not raw:
+                raise MPDError("connection closed")
+            line = raw.decode("utf-8", "replace").rstrip("\n")
+            if line == "OK":
+                return out
+            if line.startswith("ACK"):
+                raise MPDError(line)
+            key, _, value = line.partition(": ")
+            out.append((key, value))
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def mpd_quote(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def mpd_targets():
+    """Return (targets, port, password) from the MPD_* environment."""
+    host = os.environ.get("MPD_HOST", "")
+    try:
+        port = int(os.environ.get("MPD_PORT") or 6600)
+    except ValueError:
+        port = 6600
+    password = ""
+    if "@" in host and not host.startswith("@"):
+        password, host = host.rsplit("@", 1)
+    if host:
+        return [host], port, password
+    targets = ["/run/mpd/socket"]
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        targets.append(os.path.join(runtime, "mpd", "socket"))
+    targets = [t for t in targets if os.path.exists(t)]
+    return targets + ["localhost"], port, password
+
+
+def mpd_connect():
+    """Return a connected MPD client, or None if MPD is not reachable."""
+    targets, port, password = mpd_targets()
+    for target in targets:
+        client = None
+        try:
+            if target.startswith("/"):
+                if not hasattr(socket, "AF_UNIX"):
+                    continue
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(3)
+                sock.connect(target)
+            else:
+                sock = socket.create_connection((target, port), 3)
+            client = MPD(sock)
+            if not client.reader.readline().startswith(b"OK MPD"):
+                client.close()
+                continue
+            sock.settimeout(MPD_TIMEOUT)
+            if password:
+                client.send("password " + mpd_quote(password))
+            return client
+        except (OSError, MPDError):
+            if client:
+                client.close()
+    return None
+
+
+def mpd_running():
+    m = mpd_connect()
+    if m:
+        m.close()
+        return True
+    return False
+
+
+def mpd_norm(text):
+    """Lowercase, no accents, no brackets, no punctuation, no leading 'the'."""
+    text = unicodedata.normalize("NFKD", text.casefold())
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    text = text.replace("&", " and ")
+    text = re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", text)
+    text = " ".join(re.sub(r"[^\w]+", " ", text).split())
+    return text[4:] if text.startswith("the ") else text
+
+
+def similarity(a, b):
+    a, b = mpd_norm(a), mpd_norm(b)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    ratio = difflib.SequenceMatcher(None, a, b).ratio()
+    if min(len(a), len(b)) >= 4 and (a in b or b in a):
+        ratio = max(ratio, 0.9)
+    return ratio
+
+
+def match_score(artist, album, cand):
+    albumartist, track_artist, name = cand
+    if albumartist or track_artist:
+        who = max(similarity(artist, albumartist),
+                  similarity(artist, track_artist))
+    else:
+        who = 0.5          # untagged artist: neither a hit nor a miss
+    return 0.6 * similarity(album, name) + 0.4 * who
+
+
+def mpd_albums(m):
+    """Every (albumartist, artist, album) triple in the MPD database."""
+    found, albumartist, artist = [], "", ""
+    for key, value in m.send("list album group albumartist group artist"):
+        if key == "AlbumArtist":
+            albumartist = value
+        elif key == "Artist":
+            artist = value
+        elif key == "Album" and value:
+            found.append((albumartist, artist, value))
+    return found
+
+
+def mpd_songs(m, cand):
+    """Songs of one candidate album, grouped by folder."""
+    albumartist, artist, name = cand
+    parts = [f"(Album == {mpd_quote(name)})"]
+    if albumartist:
+        parts.append(f"(AlbumArtist == {mpd_quote(albumartist)})")
+    elif artist:
+        parts.append(f"(Artist == {mpd_quote(artist)})")
+    expr = "(" + " AND ".join(parts) + ")"
+    songs, cur = [], None
+    for key, value in m.send("find " + mpd_quote(expr)):
+        if key == "file":
+            cur = {"file": value}
+            songs.append(cur)
+        elif cur is not None:
+            cur.setdefault(key, value)
+    folders = {}
+    for s in songs:
+        folders.setdefault(os.path.dirname(s["file"]), []).append(s)
+    return folders
+
+
+def mpd_music_dir(m):
+    try:
+        for key, value in m.send("config"):
+            if key == "music_directory":
+                return value
+    except MPDError:
+        pass          # only local socket clients may ask for the config
+    return os.environ.get("MPD_MUSIC_DIR", "")
+
+
+def mpd_matches(m, artist, album):
+    """Ranked list of albums (one per folder) that look like the wanted one."""
+    scored = sorted(((match_score(artist, album, c), c)
+                     for c in mpd_albums(m)), reverse=True)
+    scored = [x for x in scored if x[0] >= MIN_MATCH][:MAX_CHOICES * 2]
+    found = {}
+    for score, cand in scored:
+        for folder, songs in mpd_songs(m, cand).items():
+            e = found.setdefault(folder, {"folder": folder, "score": score,
+                                          "songs": {}})
+            e["score"] = max(e["score"], score)
+            for s in songs:
+                e["songs"].setdefault(s["file"], s)
+    return sorted(found.values(), key=lambda e: (-e["score"], e["folder"]))[
+        :MAX_CHOICES]
+
+
+def describe(entry, number, music_dir):
+    songs = list(entry["songs"].values())
+    first = songs[0]
+    who = first.get("AlbumArtist") or first.get("Artist") or "?"
+    exts = sorted({os.path.splitext(s["file"])[1].lstrip(".").upper()
+                   for s in songs} - {""})
+    path = os.path.join(music_dir, entry["folder"]) if music_dir \
+        else entry["folder"]
+    print(f"  {number}) {who} - {first.get('Album', '?')}  "
+          f"[match {round(entry['score'] * 100)}%]")
+    print(f"     Date: {first.get('Date', '-')}   "
+          f"Genre: {first.get('Genre', '-')}   "
+          f"Tracks: {len(songs)}   Format: {', '.join(exts) or '-'}")
+    print(f"     Folder: {path or '(music root)'}")
+
+
+def mpd_choose(m, artist, album):
+    """Return the entry to play, or None (not found or cancelled)."""
+    results = mpd_matches(m, artist, album)
+    if not results:
+        print(f"not found in the MPD database: {artist} - {album}")
+        return None
+    best = results[0]
+    if best["score"] >= SURE_MATCH and (
+            len(results) == 1 or results[1]["score"] < 0.8):
+        return best
+    music_dir = mpd_music_dir(m)
+    print(f"No single exact match for {artist} - {album}. "
+          "Closest in the MPD database:")
+    for i, e in enumerate(results, 1):
+        describe(e, i, music_dir)
+    ans = input("Play which one? (number, Enter to cancel) ").strip()
+    if ans.isdigit() and 1 <= int(ans) <= len(results):
+        return results[int(ans) - 1]
+    print("cancelled")
+    return None
+
+
+def song_order(s):
+    def num(text):
+        hit = re.match(r"\d+", text or "")
+        return int(hit.group()) if hit else 0
+    return (num(s.get("Disc")), num(s.get("Track")), s["file"])
+
+
+def search_and_play(artist, album):
+    """Find the album in MPD (fuzzy), replace the queue with it and play."""
+    m = mpd_connect()
+    if not m:
+        print(MPD_DOWN)
+        return False
+    try:
+        entry = mpd_choose(m, artist, album)
+        if not entry:
+            return False
+        songs = sorted(entry["songs"].values(), key=song_order)
+        m.send("\n".join(
+            ["command_list_begin", "clear"]
+            + [f"add {mpd_quote(s['file'])}" for s in songs]
+            + ["play", "command_list_end"]))
+        print(f"playing in MPD: {entry['folder'] or '(music root)'} "
+              f"({len(songs)} tracks; the queue was replaced)")
+        return True
+    except (MPDError, OSError) as e:
+        print(f"MPD error: {e}")
+        return False
+    finally:
+        m.close()
+
+
+def play_logged(r):
+    """Play a logged row. Only digital albums are searched in MPD."""
+    if r["format"] != "digital":
+        print(f"{r['artist']} - {r['album']} is logged as {r['format']}; "
+              "only digital albums are searched in MPD")
+        return
+    if not mpd_running():
+        print(MPD_DOWN)
+        return
+    search_and_play(r["artist"], r["album"])
+
+
 # ---------- input ----------
 
 def ask(label, default="", check=None):
@@ -1123,6 +1453,50 @@ def cmd_rm(args):
           "(ids after the removed ones have shifted down)")
 
 
+# ---------- play commands (log) ----------
+
+def cmd_play(args):
+    rows = with_counts(load())
+    if args.what == "pick":
+        if not mpd_running():
+            sys.exit(MPD_DOWN)
+        pool = [r for r in representatives(rows) if r["format"] == "digital"]
+        if args.fav:
+            pool = [r for r in pool if r["favorite"] == "yes"]
+        if not pool:
+            sys.exit("no digital " + ("favorite " if args.fav else "")
+                     + "albums to pick from")
+        r = random.choice(pool)
+        table([cells(r)], HEADER, RIGHT)
+        search_and_play(r["artist"], r["album"])
+        return
+    if args.fav:
+        sys.exit("'fav' only works with: albumlog play pick fav")
+    if not args.what.isdigit():
+        sys.exit("use: albumlog play ID | albumlog play pick [fav]")
+    r = find(rows, int(args.what))
+    if r["format"] != "digital":
+        sys.exit(f"{r['artist']} - {r['album']} is logged as {r['format']}; "
+                 "only digital albums are searched in MPD")
+    if not mpd_running():
+        sys.exit(MPD_DOWN)
+    search_and_play(r["artist"], r["album"])
+
+
+def play_from_list(rows, text):
+    """The l key in the list: play one of the rows by its # number."""
+    if not text:
+        text = input("Play which #? ").strip()
+    if not text.isdigit():
+        print("type the # number of an album, for example: l 12")
+        return
+    r = next((x for x in rows if x["id"] == int(text)), None)
+    if not r:
+        print(f"no row with # {text} in this view")
+        return
+    play_logged(r)       # checks the format first, then whether MPD runs
+
+
 # ---------- wishlist commands ----------
 
 def cmd_wish_add(args):
@@ -1198,7 +1572,22 @@ def cmd_wish_pick(args):
         wishes = [r for r in wishes if r["priority"] == "yes"]
     if not wishes:
         sys.exit("nothing to pick from (add one with: albumlog wish add)")
-    table([wish_cells(random.choice(wishes))], WISH_HEADER, WISH_RIGHT)
+    w = random.choice(wishes)
+    table([wish_cells(w)], WISH_HEADER, WISH_RIGHT)
+    # No MPD running (or no terminal): no question is asked.
+    if sys.stdin.isatty() and mpd_running() and confirm(
+            "Search and play it in MPD?", False):
+        search_and_play(w["artist"], w["album"])
+
+
+def cmd_wish_play(args):
+    wishes = wload()
+    w = find(wishes, args.id)
+    if not mpd_running():
+        sys.exit("wish play will not work: no MPD service is running on "
+                 "this machine")
+    table([wish_cells(w)], WISH_HEADER, WISH_RIGHT)
+    search_and_play(w["artist"], w["album"])
 
 
 def cmd_wish_list(args):
@@ -1270,7 +1659,7 @@ def cmd_list(args):
         table(chunk, HEADER, RIGHT, measure=measure)
         try:
             cmd = input("[n]ext [p]rev [d]ate [f]av [a]rtist [b]album [y]ear "
-                        "[t]imes [r]everse [q]uit > ").strip().lower()
+                        "[t]imes p[l]ay [r]everse [q]uit > ").strip().lower()
         except EOFError:
             return
         if cmd in ("q", "quit"):
@@ -1283,6 +1672,9 @@ def cmd_list(args):
             reverse, page = not reverse, 0
         elif cmd in keys:
             key, reverse, page = keys[cmd], False, 0
+        elif cmd.split()[0] == "l":
+            words = cmd.split()
+            play_from_list(rows, words[1] if len(words) > 1 else "")
 
 
 # ---------- summaries ----------
@@ -1431,7 +1823,7 @@ def main():
     p = argparse.ArgumentParser(
         prog="albumlog",
         usage="albumlog [add | list | artists | years | tags | stats | fav ID | "
-              "edit ID | rm ID | wish ...]",
+              "edit ID | rm ID | play ID|pick | wish ...]",
         description="A small offline log of the albums you listen to, "
                     "with a wishlist of albums you plan to hear.",
         epilog=HELP_EPILOG,
@@ -1506,6 +1898,13 @@ def main():
         s.add_argument("id", type=int, metavar="ID")
         s.set_defaults(func=func)
 
+    pl = sub.add_parser("play", help="search and play a digital album in MPD")
+    pl.add_argument("what", metavar="ID|pick",
+                    help="a # number, or pick for a random album")
+    pl.add_argument("fav", nargs="?", choices=["fav"],
+                    help="with pick: only favorite albums")
+    pl.set_defaults(func=cmd_play)
+
     wp = sub.add_parser("wish", help="the wishlist of albums to listen to")
     wsub = wp.add_subparsers(dest="wcmd", metavar="wish command")
     wsub.add_parser("add", help="add an album").set_defaults(func=cmd_wish_add)
@@ -1519,7 +1918,7 @@ def main():
     wl.add_argument("-g", "--search", metavar="TEXT",
                     help="search artist and album")
     wl.set_defaults(func=cmd_wish_list)
-    wk = wsub.add_parser("pick", help="pick a random album")
+    wk = wsub.add_parser("pick", help="pick a random album (offers MPD play)")
     wk.add_argument("-p", "--priority", action="store_true",
                     help="pick only among priority albums")
     wk.set_defaults(func=cmd_wish_pick)
@@ -1527,7 +1926,9 @@ def main():
                              ("star", cmd_wish_star, "toggle the priority star"),
                              ("rm", cmd_wish_rm, "remove a wishlist entry"),
                              ("done", cmd_wish_done,
-                              "move an entry into the log")):
+                              "move an entry into the log"),
+                             ("play", cmd_wish_play,
+                              "search and play an entry in MPD")):
         s = wsub.add_parser(name, help=text)
         s.add_argument("id", type=int, metavar="ID")
         s.set_defaults(func=func)
